@@ -1,5 +1,7 @@
 """Test store class."""
 
+import os
+
 import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
@@ -54,6 +56,44 @@ def test_store_attrs(tmp_path):
     assert "attr3" in store.attrs
     with pytest.raises(OSError):
         store.attrs["attr4"] = "test"
+
+
+def test_store_attrs_read_does_not_modify_file(tmp_path):
+    path = tmp_path / "test.h5"
+    store = Store(path, attributes={"attr1": 1})
+    st = os.stat(path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - 10_000_000_000))
+    mtime = os.stat(path).st_mtime_ns
+    assert store.attrs["attr1"] == 1
+    assert "attr1" in store.attrs
+    assert store.attrs.get("missing", 5) == 5
+    assert store.attrs.to_dict()["attr1"] == 1
+    assert os.stat(path).st_mtime_ns == mtime
+    store.attrs["attr2"] = 2  # writes still go through the store's own mode
+    assert store.attrs["attr2"] == 2
+    assert os.stat(path).st_mtime_ns != mtime
+
+
+def test_store_attrs_read_while_open_for_writing(tmp_path):
+    store = Store(tmp_path / "test.h5", attributes={"attr1": 1})
+    with store.open() as h5:
+        h5.attrs["attr2"] = 2
+        assert store.attrs["attr2"] == 2
+        assert store.attrs.to_dict()["attr1"] == 1
+        h5.attrs["attr3"] = 3
+    assert store.attrs["attr3"] == 3
+
+
+def test_store_attrs_missing_file(tmp_path):
+    # a writable store still creates a missing file on an attribute read, as when it opened with its own mode
+    path = tmp_path / "test.h5"
+    store = Store(path, init=False)
+    assert store.attrs.get("attr1") is None
+    assert path.exists()
+    # a read-only store raises
+    store = Store(tmp_path / "other.h5", mode="r", init=False)
+    with pytest.raises(FileNotFoundError):
+        store.attrs.get("attr1")
 
 
 def test_store_api(tmp_path):

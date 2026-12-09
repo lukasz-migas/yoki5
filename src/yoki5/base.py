@@ -28,6 +28,8 @@ from yoki5.utilities import (
 # Local globals
 RECOGNIZED_MODES = ["a", "r", "r+", "w"]
 WRITABLE_MODES = ["a", "w"]
+# file header values that read-only stores load lazily
+_HEADER_ATTRS = ("HDF5_GROUPS", "HDF5_ATTRIBUTES", "VERSION")
 
 
 class Store:
@@ -162,16 +164,34 @@ class Store:
                 self._flush(h5)
                 self.HDF5_GROUPS = list(h5.keys())
                 self.HDF5_ATTRIBUTES = dict(h5.attrs.items())
-        elif not Path(self.path).exists():
-            self.HDF5_GROUPS = []
-            self.HDF5_ATTRIBUTES = {}
-            self.VERSION = "N/A"
-            return
+            self.VERSION = self.HDF5_ATTRIBUTES.get("VERSION", "N/A")
+        elif any(hasattr(type(self), name) for name in _HEADER_ATTRS):
+            # a class-level value would shadow the lazy lookup in `__getattr__`, so read the header now
+            self._read_header()
         else:
+            # read-only: defer opening the file until one of `_HEADER_ATTRS` is first accessed (see `__getattr__`)
+            self._header_pending = True
+
+    def __getattr__(self, item: str) -> ty.Any:
+        """Read the file header on first access to `HDF5_GROUPS`, `HDF5_ATTRIBUTES` or `VERSION` (read-only stores)."""
+        if item in _HEADER_ATTRS and self.__dict__.get("_header_pending"):
+            self._read_header()
+            return self.__dict__[item]
+        # look the name up again so the original error surfaces, e.g. an AttributeError raised inside a property
+        return object.__getattribute__(self, item)
+
+    def _read_header(self) -> None:
+        """Read groups, attributes and version of the file; a missing file gives empty values and version 'N/A'."""
+        try:
             with self.open("r") as h5:
-                self.HDF5_GROUPS = list(h5.keys())
-                self.HDF5_ATTRIBUTES = dict(h5.attrs.items())
-        self.VERSION = self.HDF5_ATTRIBUTES.get("VERSION", "N/A")
+                groups, attributes = list(h5.keys()), dict(h5.attrs.items())
+        except FileNotFoundError:
+            groups, attributes = [], {}
+        self.HDF5_GROUPS = groups
+        self.HDF5_ATTRIBUTES = attributes
+        self.VERSION = attributes.get("VERSION", "N/A")
+        # cleared last so a concurrent `__getattr__` either finds the values or reads the header itself
+        self._header_pending = False
 
     def get_group_names(self, group: str | None = None, include_group: bool = False) -> list[str]:
         """Get list of group names."""

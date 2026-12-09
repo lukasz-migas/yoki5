@@ -1,5 +1,6 @@
 """Test storage utils"""
 
+import os
 from pathlib import Path
 
 import h5py
@@ -156,6 +157,24 @@ def test_get_object_path(tmp_path):
 
     with pytest.raises(ValueError, match="empty"):
         get_object_path("missing", lambda _tag: [], "dataset")
+    with pytest.raises(ValueError, match="does not exist"):
+        get_object_path("gone", lambda _tag: [tmp_path / "gone.h5"], "dataset")
+
+
+def test_get_object_path_stats_existing_file_once(tmp_path, monkeypatch):
+    file_a = tmp_path / "alpha_one.h5"
+    file_a.touch()
+    calls = []
+    original = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == str(file_a):
+            calls.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    assert get_object_path(str(file_a), lambda _tag: [], "dataset") == file_a
+    assert len(calls) == 1
 
 
 def test_optimize_chunks_along_axis():
