@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import typing as ty
 from contextlib import contextmanager, suppress
 from datetime import datetime
@@ -221,9 +222,16 @@ class Store:
 
     @contextmanager
     def open(self, mode: str | None = None) -> ty.Generator[h5py.File, None, None]:
-        """Safely open storage."""
+        """Safely open storage.
+
+        Inside `keep_open`, the handle kept for the calling thread is reused instead of opening the file again.
+        """
         if mode is None:
             mode = self.mode
+        kept = self._get_kept_handle(mode)
+        if kept is not None:
+            yield kept
+            return
         try:
             f_ptr = h5py.File(self.path, mode=mode, rdcc_nbytes=1024 * 1024 * 4)
         except FileExistsError:
@@ -234,6 +242,39 @@ class Store:
             with suppress(Exception):  # provenance must never break a write
                 self._apply_provenance_stamp(f_ptr)
             f_ptr.close()
+
+    @contextmanager
+    def keep_open(self) -> ty.Generator[Store, None, None]:
+        """Keep the file open while the block runs, so that `open` calls from the same thread reuse one handle.
+
+        Every `open` otherwise opens and closes the file, which takes several round trips on a network drive, so a
+        block that reads many attributes or arrays is much faster this way. The file is opened in the store's mode.
+        Blocks can be nested (the outermost one closes the file), and other threads keep opening their own handles.
+        """
+        handles: dict[int, h5py.File] = self.__dict__.setdefault("_kept_handles", {})
+        thread_id = threading.get_ident()
+        if thread_id in handles:
+            yield self
+            return
+        with self.open() as h5:
+            handles[thread_id] = h5
+            try:
+                yield self
+            finally:
+                handles.pop(thread_id, None)
+
+    def _get_kept_handle(self, mode: str) -> h5py.File | None:
+        """Return the handle kept open for this thread by `keep_open`, if it can serve a request in `mode`."""
+        handles: dict[int, h5py.File] | None = self.__dict__.get("_kept_handles")
+        if not handles:
+            return None
+        h5 = handles.get(threading.get_ident())
+        if h5 is None or not h5.id.valid:
+            return None
+        # a read-only handle serves reads only; "w" would truncate the file, so it always opens a new handle
+        if mode == "r" or (mode in ("a", "r+") and h5.mode == "r+"):
+            return h5
+        return None
 
     def close(self) -> None:
         """Safely close file."""

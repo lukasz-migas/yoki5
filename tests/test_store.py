@@ -258,3 +258,51 @@ def test_repack_rejects_non_file_source(tmp_path):
     source_dir.mkdir()
     with pytest.raises(ValueError, match="must be a file"):
         repack(source_dir, tmp_path / "copy.h5")
+
+
+def test_store_keep_open_reuses_one_handle(tmp_path, monkeypatch):
+    """Inside `keep_open`, every `open` from the same thread reuses the kept handle; nesting is allowed."""
+    import h5py
+
+    path = tmp_path / "test.h5"
+    store = Store(path, groups=["group1"])
+    store.add_data_to_group("group1", {"values": np.arange(4)}, {"attr1": 1})
+    store = Store(path, mode="r")
+
+    n_opens = []
+    original = h5py.File.__init__
+
+    def _counting_init(self, name, *args, **kwargs):
+        if isinstance(name, (str, os.PathLike)):
+            n_opens.append(name)
+        original(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(h5py.File, "__init__", _counting_init)
+    with store.keep_open():
+        with store.keep_open():
+            assert store.get_attr("group1", "attr1") == 1
+        assert store.has_group("group1")
+        assert store.get_array("group1", "values").tolist() == [0, 1, 2, 3]
+    assert len(n_opens) == 1
+
+    # outside the block every call opens the file again
+    assert store.get_attr("group1", "attr1") == 1
+    assert len(n_opens) == 2
+
+
+def test_store_keep_open_is_per_thread_and_read_only_handle_does_not_serve_writes(tmp_path):
+    """Other threads open their own handle, and a write request never gets a kept read-only handle."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "test.h5"
+    Store(path, groups=["group1"]).add_data_to_group("group1", {"values": np.arange(4)})
+    store = Store(path, mode="r")
+
+    with store.keep_open(), store.open() as kept:
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(lambda: store._get_kept_handle("r")).result()
+        assert other is None
+        assert store._get_kept_handle("r") is kept
+        assert store._get_kept_handle("a") is None
+        assert store._get_kept_handle("w") is None
+    assert not kept.id.valid  # closed when the block ends
