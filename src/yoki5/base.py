@@ -250,6 +250,9 @@ class Store:
         Every `open` otherwise opens and closes the file, which takes several round trips on a network drive, so a
         block that reads many attributes or arrays is much faster this way. The file is opened in the store's mode.
         Blocks can be nested (the outermost one closes the file), and other threads keep opening their own handles.
+
+        A read-only store cannot write inside the block: HDF5 refuses to open a write handle while the file is open, so
+        open the store in "a" or "r+" mode if the block writes.
         """
         handles: dict[int, h5py.File] = self.__dict__.setdefault("_kept_handles", {})
         thread_id = threading.get_ident()
